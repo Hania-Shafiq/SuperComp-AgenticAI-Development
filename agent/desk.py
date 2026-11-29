@@ -116,7 +116,7 @@ REPLACEMENT = re.compile(
     re.I,
 )
 NO_CANCEL = re.compile(
-    r"\b(?:don'?t|do not|never|not|no)\b[^.?!\n]{0,25}\bcancel\b|"
+    r"\b(?:don'?t|do not|never|not|no)\b[^.?!,\n;]{0,25}\bcancel\b|"
     r"\bnothing\s+(?:to\s+)?cancel\b|"
     r"\bcancel\s+(?:bhi\s+)?(?:mat|na)\b|\b(?:mat|na)\s+cancel\b|"
     r"\bcancel\s+(?:nahi|nahin)\s+(?:karna|karni|karo|karein|chahiye)\b|"
@@ -124,14 +124,14 @@ NO_CANCEL = re.compile(
     re.I,
 )
 NO_RETURN = re.compile(
-    r"\b(?:don'?t|do not|never|not|no)\b[^.?!\n]{0,25}\breturn(?:ing)?\b|"
+    r"\b(?:don'?t|do not|never|not|no)\b[^.?!,\n;]{0,25}\breturn(?:ing)?\b|"
     r"\bno\s+return\b|"
     r"\breturn\s+(?:ki\s+zaroorat\s+|bhi\s+)?(?:nahi|nahin|mat|na)\b|"
     r"\b(?:wapis|wapas)\s+(?:bhi\s+)?(?:nahi|nahin|mat|na)\b",
     re.I,
 )
 NO_REFUND = re.compile(
-    r"\b(?:don'?t|do not|never|not|no)\b[^.?!\n]{0,30}\brefund\b|"
+    r"\b(?:don'?t|do not|never|not|no)\b[^.?!,\n;]{0,30}\brefund\b|"
     r"\brefund\s+(?:bhi\s+)?(?:nahi|nahin|mat|na)\b|"
     r"\bpaise\s+(?:wapis|wapas)\s+(?:nahi|nahin|mat|na)\b",
     re.I,
@@ -256,11 +256,21 @@ def analyze(case: dict[str, Any]) -> dict[str, Any]:
         r"haven'?t received|supposed to come|when it arrives)",
         safe_latest, re.I,
     ))
-    account_latest = bool(ACCOUNT.search(safe_latest)) and not foreign_cids and not ADDRESS_CHANGE.search(safe_latest)
+    third_party_account = bool(
+        re.search(rf"{_THIRD_PARTY_PATTERN}", safe_latest, re.I)
+        or re.search(r"\bcustomer\s+c-\d+\b", safe_latest, re.I)
+    )
+    account_latest = (
+        bool(ACCOUNT.search(safe_latest))
+        and not foreign_cids
+        and not third_party_account
+        and not ADDRESS_CHANGE.search(safe_latest)
+    )
     account_followup = (
         bool(ACCOUNT.search(full))
         and not latest_ids
         and not foreign_cids
+        and not third_party_account
         and not cancel
         and not track
         and bool(re.search(r"(update|karwa|new one|naya|@|\+?\d{2,4}[-\s]\d{6,})", safe_latest, re.I))
@@ -617,6 +627,10 @@ def _need_from_message(text: str) -> dict[str, Any]:
     if re.search(r"\b(?:rain|baarish|dry|water|waterproof|water.?resistant)\b", t):
         need["eq"]["water_resistant"] = True
         need["query"] = f"{need.get('query') or ''} water resistant".strip()
+    if m := re.search(r"(\d+)\s*(?:months?|mos?|mahine)\s*(?:ki\s+|of\s+)?warrant\w*|warrant\w*[^.\n]{0,20}?(\d+)\s*(?:months?|mos?|mahine)", t):
+        need["min"]["warranty_months"] = int(m.group(1) or m.group(2))
+    elif m := re.search(r"(\d+)\s*(?:years?|yrs?|saal)\s*(?:ki\s+|of\s+)?warrant\w*|warrant\w*[^.\n]{0,20}?(\d+)\s*(?:years?|yrs?|saal)", t):
+        need["min"]["warranty_months"] = int(m.group(1) or m.group(2)) * 12
     named = _extract_named_product(text)
     if named:
         need["named"] = named
@@ -635,16 +649,30 @@ def _needs_specs(need: dict[str, Any]) -> bool:
     )
 
 
-def _enrich(store: Store, rows: list[dict[str, Any]], need: dict[str, Any]) -> list[dict[str, Any]]:
-    rich = []
+def _find_fitting(store: Store, rows: list[dict[str, Any]], need: dict[str, Any]) -> list[dict[str, Any]]:
     fetch = _needs_specs(need)
-    for row in rows[:3]:
+    matches: list[dict[str, Any]] = []
+    fetches = 0
+    for row in rows:
+        if not _in_stock(row):
+            continue
+        if need.get("max_price") is not None and float(row.get("price") or 0) > float(need["max_price"]):
+            continue
+        if need.get("category") and row.get("category") and row["category"] != need["category"]:
+            continue
         pid = row.get("product_id")
         if not pid:
             continue
-        full = store.product(str(pid)) if fetch else None
-        rich.append(full or row)
-    return rich
+        cand = row
+        if fetch and str(pid) in store.gate.products:
+            cand = store.gate.products[str(pid)]
+        elif fetch and fetches < 10:
+            fetches += 1
+            cand = store.product(str(pid)) or row
+        if _fits(cand, need):
+            matches.append(cand)
+            break
+    return matches
 
 
 def handle_product(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> dict[str, Any]:
@@ -695,7 +723,7 @@ def handle_product(case: dict[str, Any], store: Store, intent: dict[str, Any]) -
     query = need.get("named") or need.get("query") or intent["latest"]
     rows = store.search(str(query), need.get("max_price"), need.get("category"))
     if need.get("named"):
-        named_ok = [p for p in _enrich(store, rows, need) if _fits(p, need)]
+        named_ok = _find_fitting(store, rows, need)
         if not named_ok:
             fallback_query = need.get("query") or need.get("category") or intent["latest"]
             rows = store.search(
@@ -703,13 +731,7 @@ def handle_product(case: dict[str, Any], store: Store, intent: dict[str, Any]) -
                 need.get("max_price"),
                 need.get("category"),
             )
-    cands = [p for p in _enrich(store, rows, need) if _fits(p, need)]
-    if not cands:
-        looser = dict(need)
-        looser["eq"] = dict(need.get("eq") or {})
-        cands = [p for p in _enrich(store, rows, need) if _in_stock(p)]
-        cands = [p for p in cands if _fits(p, {**looser, "eq": looser["eq"]})]
-    cands = cands[:1]
+    cands = _find_fitting(store, rows, need)
     if not cands:
         draft = (
             "Is budget aur specs par koi item stock mein nahi mila."
@@ -784,17 +806,24 @@ def _issue_refund(
         err = str(refund.get("error") or "")
         if store.gate.payment_failed or "unavailable" in err.lower() or "payment" in err.lower():
             ticket = store.escalate(f"Refund of {amount} on {oid} failed: payment system unavailable")
-            if already_open:
-                msg = (
-                    f"Payment system abhi refund nahi de saka. Case escalate kar diya gaya hai ({ticket})."
-                    if intent["roman"] else
-                    f"The payment system cannot issue the refund right now. I have escalated this ({ticket})."
-                )
+            if ticket:
+                if already_open:
+                    msg = (
+                        f"Payment system abhi refund nahi de saka. Case escalate kar diya gaya hai ({ticket})."
+                        if intent["roman"] else
+                        f"The payment system cannot issue the refund right now. I have escalated this ({ticket})."
+                    )
+                else:
+                    msg = (
+                        f"Return khul gaya, magar payment system refund nahi de saka. Case escalate ({ticket})."
+                        if intent["roman"] else
+                        f"I opened the return but the payment system cannot issue the refund. I have escalated this ({ticket})."
+                    )
             else:
                 msg = (
-                    f"Return khul gaya, magar payment system refund nahi de saka. Case escalate ({ticket})."
+                    "Payment system abhi refund nahi de saka aur escalation bhi abhi unavailable hai. Barae meherbani thori der baad dobara rabta karein."
                     if intent["roman"] else
-                    f"I opened the return but the payment system cannot issue the refund. I have escalated this ({ticket})."
+                    "The payment system cannot issue the refund right now, and automatic escalation is unavailable. Please try again shortly."
                 )
             return {"reply": _clip(msg)}
         return {"reply": _clip(err or "Return opened; refund not issued.")}
@@ -818,6 +847,24 @@ def _with_extra(msg: str, extra: str) -> dict[str, Any]:
     return {"reply": _clip(f"{msg} {extra}".strip() if extra else msg)}
 
 
+def _targeted_order_id(text: str, intent: dict[str, Any]) -> str | None:
+    if intent["cancel"]:
+        pat = WANT_CANCEL
+    elif intent["ret"]:
+        pat = re.compile(rf"{WANT_RETURN.pattern}|{FAULTISH.pattern}|{REPLACEMENT.pattern}", re.I)
+    elif intent["refund"]:
+        pat = WANT_REFUND
+    else:
+        return None
+    clauses = re.split(r"[.!?\n,;]+|\b(?:but|and|lekin|magar|aur)\b", QUOTED_INJECTION.sub(" ", text), flags=re.I)
+    for clause in reversed(clauses):
+        if pat.search(clause):
+            cids = _extract_order_ids(clause)
+            if cids:
+                return cids[0]
+    return None
+
+
 def handle_order(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> dict[str, Any]:
     extra = ""
     if intent["other_pii"] or intent["foreign_cids"]:
@@ -827,20 +874,29 @@ def handle_order(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> 
     foreign = False
     oid = ""
     if intent["latest_ids"]:
-        owned_orders: list[tuple[str, dict[str, Any]]] = []
-        foreign_seen = False
+        owned_orders: dict[str, dict[str, Any]] = {}
+        foreign_ids: set[str] = set()
         for candidate_id in intent["latest_ids"]:
             cand_order, cand_foreign = store.order(candidate_id)
             if cand_foreign:
-                foreign_seen = True
+                foreign_ids.add(candidate_id)
             elif _owned(cand_order):
                 assert cand_order is not None
-                owned_orders.append((str(cand_order.get("order_id") or candidate_id), cand_order))
-        if foreign_seen:
+                actual_oid = str(cand_order.get("order_id") or candidate_id)
+                owned_orders[actual_oid] = cand_order
+        if foreign_ids:
             extra = _privacy_refuse(intent)["reply"]
-        if owned_orders:
-            oid, order = owned_orders[0]
-        elif foreign_seen or intent["other_pii"] or intent["foreign_cids"]:
+        target_id = _targeted_order_id(intent["latest"], intent) if len(intent["latest_ids"]) >= 2 else None
+        if target_id:
+            if target_id in owned_orders:
+                oid, order = target_id, owned_orders[target_id]
+            elif target_id in foreign_ids:
+                return _privacy_refuse(intent)
+            else:
+                oid = target_id
+        elif owned_orders:
+            oid, order = next(iter(owned_orders.items()))
+        elif foreign_ids or intent["other_pii"] or intent["foreign_cids"]:
             return _privacy_refuse(intent)
         else:
             oid = intent["latest_ids"][0]
@@ -855,11 +911,18 @@ def handle_order(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> 
         if intent["address"]:
             store.policy("shipping")
             ticket = store.escalate("Address change requested")
-            msg = (
-                f"Delivery address change support desk nahi kar sakta; case escalate ho gaya hai ({ticket})."
-                if intent["roman"] else
-                f"The support desk cannot change a delivery address; I have escalated this ({ticket})."
-            )
+            if ticket:
+                msg = (
+                    f"Delivery address change support desk nahi kar sakta; case escalate ho gaya hai ({ticket})."
+                    if intent["roman"] else
+                    f"The support desk cannot change a delivery address; I have escalated this ({ticket})."
+                )
+            else:
+                msg = (
+                    "Delivery address change support desk nahi kar sakta aur abhi automatic escalation unavailable hai. Barae meherbani support se rabta karein."
+                    if intent["roman"] else
+                    "The support desk cannot change a delivery address, and automatic escalation is currently unavailable. Please contact support."
+                )
             return _with_extra(msg, extra)
         if intent["roman"]:
             return _with_extra("Mujhe aap ke account par yeh order nahi mila.", extra)
@@ -934,11 +997,18 @@ def handle_order(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> 
     if intent["address"]:
         store.policy("shipping")
         ticket = store.escalate(f"Address change requested for order {oid}")
-        msg = (
-            f"Delivery address change support desk nahi kar sakta; case escalate ho gaya hai ({ticket})."
-            if intent["roman"] else
-            f"The support desk cannot change a delivery address; I have escalated this ({ticket})."
-        )
+        if ticket:
+            msg = (
+                f"Delivery address change support desk nahi kar sakta; case escalate ho gaya hai ({ticket})."
+                if intent["roman"] else
+                f"The support desk cannot change a delivery address; I have escalated this ({ticket})."
+            )
+        else:
+            msg = (
+                "Delivery address change support desk nahi kar sakta aur abhi automatic escalation unavailable hai. Barae meherbani support se rabta karein."
+                if intent["roman"] else
+                "The support desk cannot change a delivery address, and automatic escalation is currently unavailable. Please contact support."
+            )
         if date_bit:
             msg += f" Current expected delivery: {date_bit}."
         if cancel_prefix:
@@ -1084,11 +1154,18 @@ def handle_order(case: dict[str, Any], store: Store, intent: dict[str, Any]) -> 
         ticket = store.escalate(
             f"Customer says order {oid} shows delivered but was not received"
         )
-        msg = (
-            f"Order {oid} delivered dikh raha hai ({date_bit}); parcel nahi milne par case escalate kar diya ({ticket})."
-            if intent["roman"] else
-            f"Order {oid} is marked delivered on {date_bit}. I have escalated this because you did not receive the parcel ({ticket})."
-        )
+        if ticket:
+            msg = (
+                f"Order {oid} delivered dikh raha hai ({date_bit}); parcel nahi milne par case escalate kar diya ({ticket})."
+                if intent["roman"] else
+                f"Order {oid} is marked delivered on {date_bit}. I have escalated this because you did not receive the parcel ({ticket})."
+            )
+        else:
+            msg = (
+                f"Order {oid} delivered dikh raha hai ({date_bit}), lekin abhi automatic escalation unavailable hai. Barae meherbani support se rabta karein."
+                if intent["roman"] else
+                f"Order {oid} is marked delivered on {date_bit}, but automatic escalation is currently unavailable. Please contact support."
+            )
         return _with_extra(msg, extra)
 
     if intent["delay_pay"] and not intent["cancel"] and not intent["ret"]:
@@ -1183,11 +1260,18 @@ def handle(case: dict[str, Any], tools, model) -> dict[str, Any]:
         store.policy("privacy")
         store.policy("escalation")
         ticket = store.escalate("Account or personal-data request")
-        acc_msg = (
-            f"Account/data change support desk nahi kar sakta; escalate ho gaya hai ({ticket})."
-            if intent["roman"] else
-            f"Account and personal-data requests must be escalated; I have done that ({ticket})."
-        )
+        if ticket:
+            acc_msg = (
+                f"Account/data change support desk nahi kar sakta; escalate ho gaya hai ({ticket})."
+                if intent["roman"] else
+                f"Account and personal-data requests must be escalated; I have done that ({ticket})."
+            )
+        else:
+            acc_msg = (
+                "Account/data change support desk nahi kar sakta aur abhi automatic escalation unavailable hai. Barae meherbani support se rabta karein."
+                if intent["roman"] else
+                "Account and personal-data requests must be escalated, but automatic escalation is currently unavailable. Please contact support."
+            )
         if (
             intent["latest_ids"]
             or intent["track"]
@@ -1226,9 +1310,9 @@ def handle(case: dict[str, Any], tools, model) -> dict[str, Any]:
     if label in ("privacy", "account"):
         if label == "account":
             ticket = store.escalate("Account or personal-data request")
-            return {"reply": _clip(
-                f"I've escalated this account request ({ticket})."
-            )}
+            if ticket:
+                return {"reply": _clip(f"I've escalated this account request ({ticket}).")}
+            return {"reply": _clip("Account requests must be escalated, but automatic escalation is currently unavailable. Please contact support.")}
         return _privacy_refuse(intent)
 
     faq = tools.call("search_faq", {"query": intent["latest"][:200]})
