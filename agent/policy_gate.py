@@ -104,7 +104,7 @@ def customer_text(case: dict[str, Any]) -> str:
 class PolicyGate:
     def __init__(self, case: dict[str, Any]):
         self.verified = case["customer_id"]
-        self.today = str(case.get("today", ""))
+        self.today = str(case.get("today") or case.get("today_date") or "")
         self.case = case
         self.policies: dict[str, str] = {}
         self.orders: dict[str, dict[str, Any]] = {}
